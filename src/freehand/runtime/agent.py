@@ -1959,7 +1959,10 @@ class Agent:
             except (Cancelled, KeyboardInterrupt):
                 # Saved while the lock is still held: once it is free another process may start a turn, and a save
                 # from here after that would put this process's older transcript over that turn's.
-                (on_cancel or self.interrupted)()
+                # An automatic turn cancelled before submission has nothing to tidy. Saving from that
+                # unverified state could overwrite a pending message in another terminal.
+                if started or expected_transcript_sha is None:
+                    (on_cancel or self.interrupted)()
                 raise
             except Exception as exc:
                 if not started:  # A stale resume or failed setup must not overwrite the previous turn's outcome.

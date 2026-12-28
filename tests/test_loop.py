@@ -627,3 +627,65 @@ def test_guard_counts_human_spending_after_arming_only(terminal):
     now[0] += 10
     app.poll_loop()
     assert len(server.requests) == 1 and not app.busy
+
+
+def test_stop_before_submit_cannot_overwrite_another_terminals_staged_output(terminal, monkeypatch):
+    app, now, server = terminal
+    other = ui.Interactive(app.dir, app.cwd, console=Console(file=io.StringIO()), pt_output=DummyOutput())
+    monkeypatch.setattr(ui.inputs, "run_shell", lambda *a, **kw: (0, "staged elsewhere"))
+    entered, finish = threading.Event(), threading.Event()
+    submit = app.agent.submit
+
+    def blocked(*a, **kw):
+        entered.set()
+        assert finish.wait(5)
+        return submit(*a, **kw)
+
+    monkeypatch.setattr(app.agent, "submit", blocked)
+    app.handle("/loop 1s check")
+    now[0] += 2
+    app.poll_loop()
+    try:
+        assert entered.wait(5)
+        other.handle("!test")
+        path = app.dir / "transcript.json"
+        staged = path.read_bytes()
+        assert b"staged elsewhere" in staged
+        app.handle("/loop stop")
+    finally:
+        finish.set()
+        app.worker.join(5)
+    assert not app.busy and app.loop_job is None and not server.requests
+    assert path.read_bytes() == staged
+
+
+@pytest.mark.parametrize("action", ["model", "credentials"])
+@pytest.mark.parametrize("owner", ["same", "other", "closed"])
+def test_unused_session_with_schedule_survives_provider_change(terminal, monkeypatch, action, owner):
+    app, now, server = terminal
+    before = app.dir
+    other = ui.Interactive(before, app.cwd, console=Console(file=io.StringIO()), pt_output=DummyOutput())
+    try:
+        if owner == "same":
+            app.handle("/loop 10m --persist same terminal")
+        elif owner == "other":
+            other.handle("/loop 10m other terminal")
+        else:
+            other.handle("/loop 10m --persist paused")
+            other.end_session()
+        if action == "model":
+            cid = ui.connections.mutate({"name": "Test", "config": {"provider": "openai-chat", "api_base": server.url,
+                                                                    "auth": "none", "model": "test"}})["id"]
+            app.switch_connection(cid, "test")
+        else:
+            monkeypatch.setattr(session, "credentials_problem", lambda cfg: "missing" if cfg is app.agent.cfg else None)
+            assert app.adopt_credentials()
+        assert app.dir != before and app.loop_job is None
+        assert before.is_dir() and (before / "config.json").exists()
+        if owner == "other":
+            assert other.loop_job and other.loop_owner
+        else:
+            assert recurring.load(before).paused
+        assert not server.requests
+    finally:
+        other.end_session()

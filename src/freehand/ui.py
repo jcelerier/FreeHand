@@ -3816,8 +3816,15 @@ def discard(d: Path) -> None:
     import shutil
 
     from freehand.runtime import calltrace
-    shutil.rmtree(d, ignore_errors=True)
-    shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
+    # No conversation yet does not mean unused: a loop may be waiting for its first wake here or elsewhere.
+    try:
+        with session.loop_lock(d):
+            if recurring.state_file(d).exists():
+                return
+            shutil.rmtree(d, ignore_errors=True)
+            shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
+    except (OSError, RuntimeError):
+        return  # Leave it alone if another terminal owns it or its state cannot be checked.
 
 
 def file_changes(snaps: Snapshots, commit: str, path: str = "") -> tuple[list[tuple[str, str, str, str]], str]:
