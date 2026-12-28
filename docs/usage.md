@@ -106,6 +106,7 @@ sharing.
 | `/mouse` | leave selection and scrolling to the terminal, or take them back (`mouse` in config) |
 | `/export` | save the session as a self-contained web page |
 | `/status`, `/usage` | model, credentials, context, token use, MCP servers and skills |
+| `/loop` | [repeat a message when idle](#recurring-messages) in the terminal (`/loop 10m PROMPT`) |
 | `/new` (or `/clear`), `/rename` | start a fresh session (in the same folder, as trusted as this one), name this one |
 | `/mcp` | your MCP servers; pick one to list its tools (`/mcp NAME`) |
 | `/login` | continue with ChatGPT or paste an API key (typed unseen) |
@@ -125,6 +126,45 @@ A word after `/` that is no command is not sent to the model: Freehand says so a
 
 A turn longer than 30 seconds rings the terminal bell when it ends; set `"notify": "system"` (macOS notification) or
 `"off"` in `~/.freehand/config.json`.
+
+### Recurring messages
+
+In the interactive terminal, `/loop 10m Check whether the test run has finished` schedules the first message ten
+minutes from now. The next interval starts when the automated reply finishes. If you type, leave a draft, open a
+picker, have a pending question or are already running a turn, the message waits. The composer must be empty and
+quiet for two seconds. Missed intervals become **one** wake, not a queue. Shared `!` output waits for a human
+message. The terminal must stay open; this is not a background service, a print-mode option or a web feature.
+
+```
+/loop 10m [--count 12] [--for 24h] [--max-cost 2.50] [--persist] [--] PROMPT
+/loop status
+/loop pause
+/loop resume
+/loop stop
+```
+
+- Durations are positive whole numbers followed by `s`, `m`, `h` or `d`. The default is at most 12 attempts in
+  24 hours. `--count` accepts 1–999; `--for` must exceed the interval and cannot exceed seven days. The expiry
+  keeps running while paused. Use `--` before a prompt starting with `--`.
+- `--max-cost` is optional: stop once the **additional reported session cost** since setup reaches this many US
+  dollars, including intervening human turns. Unavailable cost prevents further wakes. This checks **between
+  turns**, not per call: one turn can make many calls and exceed the amount before pricing arrives. This isn't a
+  billing cap. Neither time nor cost limits interrupt work already running. Existing session limits still apply.
+- Check the countdown and remaining attempts above the footer or with `/loop status`. Pause leaves current work
+  alone. Esc or Ctrl-C interrupts a running turn and pauses the schedule; a failed turn also pauses it. Resume
+  starts a fresh interval. Stop removes the schedule and interrupts a still-automated turn. Only one loop can own
+  a session. Switching sessions drops an unsaved loop. `/new` and `/fork` don't inherit it.
+- `--persist` stores the prompt and limits locally in the session's `.state/loop.json` (plain text; 64 KiB
+  maximum). Reopening a session **never starts the loop**: use `/loop resume` and re-enter the exact prompt in
+  the hidden field. If you don't know it, stop the loop instead. Before the first message, the session won't
+  appear in `/resume` or `-c`; use the `freehand --resume ID` command shown at setup. Expiry across restarts
+  uses the system clock. Each attempt is counted before sending, even if interrupted. Setup and wakes stay out
+  of input history, but sent messages are normal conversation data in logs, exports and copies of the session.
+- Each wake is marked `[Automated /loop, not user approval]`. The text is sent literally, without running a
+  slash command, `!` command, skill or file mention. It grants no permissions. The model still has the same
+  tools and can run commands as you; **this is not a sandbox**. Only on the automated turn, the model can stop
+  the schedule on completion or when it needs you by ending its final reply with `[FREEHAND_LOOP_STOP]` on a
+  line of its own. It cannot start or resume a loop that way.
 
 ## What the model is given
 

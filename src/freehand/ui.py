@@ -43,7 +43,7 @@ from rich.table import Table
 from rich.text import Text
 
 from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, questions,
-                      session, style, tui, updates, usercommands)
+                      recurring, session, style, tui, updates, usercommands)
 from freehand.runtime import auth, osutil, providers
 from freehand.runtime.agent import PRICING, Agent, Cancelled, SessionBusy, base_model, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots, warm_async
@@ -65,6 +65,7 @@ COMMAND_GROUPS = [
         "/new": "start a new session in this directory",
         "/resume": "switch to an earlier session (ctrl+a: every folder's; ctrl+r renames, ctrl+d deletes)",
         "/rename": "give this session a title",
+        "/loop": "repeat a message when idle (/loop 10m PROMPT; status, pause, resume, stop)",
         "/status": "model, credentials, context and cost of this session",
         "/quit": "leave (Ctrl-D also works)",
     }),
@@ -87,7 +88,9 @@ COMMAND_GROUPS = [
     }),
 ]
 COMMANDS = {name: about for _, group in COMMAND_GROUPS for name, about in group.items()}
-NEEDS_ARG = {"/rename"}
+HEADLESS_COMMANDS = COMMANDS.keys() - {"/loop"}  # a user's /loop command still works in print mode
+NEEDS_ARG = {"/rename", "/loop"}
+SHARED_SHELL = "I ran this command myself:\n$ "
 SCROLLBACK_LINES = 5000                   # of the conversation, written to the terminal on leaving the full screen
 # the words other coding agents use for these, so that habit does not end in "no command"; not in the menu
 ALIASES = {"/exit": "/quit", "/clear": "/new", "/branch": "/fork"}
@@ -1465,6 +1468,7 @@ class Interactive:
             self.prefill = first
 
     def end_session(self) -> None:
+        self.release_loop()
         hooks.run_event("on_session_end", {"session": self.dir.name, "cwd": str(self.cwd)}, cwd=self.cwd)
 
     def open(self, session_dir: Path, *, cwd: Path | None = None) -> None:
@@ -1473,6 +1477,13 @@ class Interactive:
         if cwd is not None:
             self.cwd = cwd
         self.dir = session_dir
+        self.loop_owner = None
+        self.loop_turn: recurring.Loop | None = None
+        self.loop_job: recurring.Loop | None = None
+        try:
+            self.loop_job = recurring.load(session_dir)
+        except (OSError, ValueError, RecursionError):
+            self.say("Saved loop unreadable; not started.", "warn")
         self.agent = Agent(session_dir)
         if session_dir not in self.question_boxes:
             self.question_boxes[session_dir] = questions.Questions(self.queue_lock, self.refresh, self.send_answer)
@@ -1497,6 +1508,7 @@ class Interactive:
     def observe(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "delivered":
             with self.queue_lock:
+                self.loop_turn = None  # human steering now owns this reply
                 if self.queued:
                     self.queued.pop(0)
         if kind == "model_call":
@@ -1653,10 +1665,13 @@ class Interactive:
 
     def status_line_text(self) -> str | None:
         """The latest line the user's status-line command printed, shown above the footer."""
-        return self.status_cmd.line()
+        line = self.status_cmd.line()
+        job = self.loop_job
+        return " · ".join(filter(None, (job.status(), line))) if job else line
 
     def interrupt(self) -> None:
         if self.busy:
+            self.pause_loop("interrupted")
             self.stopping = True
             self.agent.cancel()
             self.questions.clear()
@@ -1685,6 +1700,8 @@ class Interactive:
     def for_history(self, text: str) -> str:
         """What ↑ brings back of a sent message: pasted text whole, an image file by its path (it attaches again);
         a clipboard image, which nothing can bring back, is left out."""
+        if recurring.is_command(text):
+            return ""
         text = self.expand_pastes(text)
         for n, path in self.image_paths.items():
             text = text.replace(f"[Image #{n}]", shlex.quote(path))
@@ -1910,6 +1927,7 @@ class Interactive:
                 try:
                     text, self.first = (self.first, None) if self.first else (self.prompt.read(prefill), None)
                 except KeyboardInterrupt:
+                    self.pause_loop("interrupted")
                     continue
                 except EOFError:                        # (while the model works the input asked first, in a flash)
                     break
@@ -1929,6 +1947,7 @@ class Interactive:
                     if self.handle(text) == "quit":
                         break
                 except KeyboardInterrupt:
+                    self.pause_loop("interrupted")
                     continue
             if self.busy:
                 self.interrupt()
@@ -1979,6 +1998,10 @@ class Interactive:
             stripped = ALIASES[cmd] + stripped[len(cmd):]
             cmd = ALIASES[cmd]
         if stripped.startswith("/") and cmd in COMMANDS:
+            if cmd == "/loop":
+                self.renderer.command(cmd)
+                self.loop_command(self.expand_pastes(stripped[len(cmd):]).strip())
+                return None
             self.renderer.command(stripped)
             if self.busy and cmd not in self.BUSY_OK:
                 # it cannot run mid-turn; back in the input, Enter runs it once the model is done
@@ -2063,12 +2086,13 @@ class Interactive:
         self.renderer.shell(command, rc, output)
         if not share:
             return
-        shared = f"I ran this command myself:\n$ {command}\n{output.rstrip()}\n[exit {rc}]"
+        shared = f"{SHARED_SHELL}{command}\n{output.rstrip()}\n[exit {rc}]"
         if self.busy:
             self.agent.queue_message(shared)
         else:
             try:
                 self.agent.add_user_context(shared)
+                self.pause_loop("shell output pending")
             except SessionBusy:
                 self.renderer.notice("The model is working on this session in another Freehand window or terminal; "
                                      "this output was not shared.", "warn")
@@ -2090,6 +2114,152 @@ class Interactive:
                 for c in commands}
         return {**COMMANDS, **mine}
 
+    def shell_pending(self) -> bool:
+        # A shared !command survives /resume and /fork. Providers store user content as a string or as parts.
+        last = self.agent.items[-1] if self.agent.items else {}
+        body = last.get("content")
+        if isinstance(body, list) and body and isinstance(body[0], dict):
+            body = body[0].get("text")
+        return (last.get("role") == "user" and isinstance(body, str)
+                and body.startswith(SHARED_SHELL))
+
+    def release_loop(self) -> None:
+        if self.loop_owner:
+            self.loop_owner.close()
+            self.loop_owner = None
+
+    def pause_loop(self, reason: str) -> None:
+        job = self.loop_job
+        if job and not job.paused:
+            job.pause(reason)
+            self.say(job.status() + " · /loop resume", "warn")
+
+    def stop_loop(self, reason: str) -> None:
+        job, self.loop_job = self.loop_job, None
+        if job and job.persist:
+            try:
+                recurring.state_file(self.dir).unlink(missing_ok=True)
+            except OSError:
+                self.say("Could not remove saved loop; it will stay paused on disk.", "warn")
+        self.release_loop()
+        self.say(f"Loop stopped ({reason}).", "dim")
+
+    def own_loop(self) -> bool:
+        if self.loop_owner:
+            return True
+        try:
+            self.loop_owner = contextlib.ExitStack()
+            self.loop_owner.enter_context(session.loop_lock(self.dir))
+            # Another terminal may have consumed, stopped or replaced a saved loop since open().
+            previous = self.loop_job
+            self.loop_job = recurring.load(self.dir)
+            if (previous.revision if previous else None) != (self.loop_job.revision if self.loop_job else None):
+                self.release_loop()
+                self.say("Saved loop changed elsewhere. Check /loop status.", "warn")
+                return False
+        except (OSError, ValueError, RuntimeError):
+            self.release_loop()
+            self.say("Loop unavailable: in use elsewhere or invalid state.", "warn")
+            return False
+        return True
+
+    def loop_command(self, arg: str) -> None:
+        job = self.loop_job
+        if not arg or arg == "help":
+            self.say(recurring.USAGE)
+        elif arg == "status":
+            self.say(job.status() if job else "Loop off.")
+        elif arg in ("stop", "pause", "resume") and not job:
+            self.say("Loop off.")
+        elif arg == "stop":
+            with self.queue_lock:
+                if not self.own_loop():
+                    return
+                self.stop_loop("user")
+                if self.loop_turn is job:
+                    self.interrupt()
+        elif arg == "pause":
+            self.pause_loop("user")
+        elif self.busy or self.stopping:
+            self.say("Start or resume a loop once the model is idle.", "warn")
+        elif self.pt_output is None and not (sys.stdin.isatty() and sys.stdout.isatty()):
+            self.say("Loops need an interactive terminal.", "warn")
+        elif self.shell_pending():
+            self.say("Send a message with the pending shell output first.", "warn")
+        elif arg == "resume" and job and job.paused:
+            if not self.own_loop() or not self.loop_job:
+                return
+            job = self.loop_job
+            if reason := job.limit(self.agent.meta):
+                self.stop_loop(reason)
+                return
+            if job.paused == "restored":
+                # A clipped picker preview can hide a changed suffix. Require the whole prompt instead.
+                typed = self.ask("Re-enter the saved prompt to resume", hidden_prompt=True,
+                                 subtitle=f"Every {job.interval}s · {job.status()}")
+                if typed != job.prompt:
+                    self.release_loop()
+                    self.say("Prompt not confirmed. Loop stays paused.", "warn")
+                    return
+            job.resume()
+            self.say(job.status())
+        elif job:
+            self.say(job.status() + " · /loop stop before starting another.")
+        else:
+            try:
+                job = recurring.parse(arg, self.agent.meta)
+                if not self.own_loop():
+                    return
+                job.save(self.dir)
+            except ValueError as exc:
+                self.release_loop()
+                self.say(str(exc), "warn")
+                return
+            except OSError:
+                self.release_loop()
+                self.say("Could not save loop; not started.", "warn")
+                return
+            self.loop_job = job
+            self.say(job.status() + " · /loop stop")
+            if job.persist and self.fresh:
+                self.say(f"Before the first message, reopen with freehand --resume {self.dir.name}.", "dim")
+
+    def poll_loop(self) -> None:
+        """Only called from the active, empty composer, after keyboard events have had a chance to run."""
+        with self.queue_lock:
+            job = self.loop_job
+            if (not job or not self.loop_owner or self.busy or self.stopping or self.quit_requested
+                    or self.setup_due or self.first or self.queued or self.prefill or self.asking
+                    or self.held is not None or self.questions.snapshot() or (self.worker and self.worker.is_alive())):
+                return
+            if reason := job.limit(self.agent.meta):
+                self.stop_loop(reason)
+                return
+            if not job.due():
+                return
+            # start_turn clears cancellation, so it must not be used to probe readiness.
+            if self.pt_output is None and not (sys.stdin.isatty() and sys.stdout.isatty()):
+                self.pause_loop("terminal unavailable")
+                return
+            if self.agent._cancel.is_set() or self.agent._inbox or self.shell_pending():
+                self.pause_loop("pending input or cancellation")
+                return
+            try:
+                with self.agent._session_lock():
+                    if self.agent.sync():
+                        self.pause_loop("session changed elsewhere")
+                        return
+                if session.credentials_problem(self.agent.cfg):
+                    self.pause_loop("sign-in needed")
+                    return
+                text = job.claim()
+                job.save(self.dir)
+            except (OSError, ValueError, SessionBusy):
+                self.pause_loop("could not check or save state")
+                return
+            self.renderer.user(text)
+            self.start_turn(text, scheduled=job)
+
     def send_answer(self, text: str) -> None:
         # The answer is literal user text, not a slash command, shell command or file mention.
         if self.busy:
@@ -2099,7 +2269,9 @@ class Interactive:
             self.renderer.user(text)
             self.start_turn(text)
 
-    def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None) -> None:
+    def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None,
+                   *, scheduled: recurring.Loop | None = None) -> None:
+        self.loop_turn = scheduled
         self.agent.reset_cancel()
         self.busy, self.stopping, self.quit_requested = True, False, False
         self.turns_started += 1
@@ -2107,7 +2279,10 @@ class Interactive:
         self.renderer.stream_chars = 0
 
         def finish() -> None:
+            self.loop_turn = None
             self.return_pending()
+            if self.stopping:
+                self.agent.reset_cancel()
             self.stopping = False
             self.renderer.close_line()
             self.busy = False
@@ -2122,6 +2297,14 @@ class Interactive:
                         break
                     attached = []
                     with self.queue_lock:
+                        if self.stopping:
+                            break  # return_pending restores messages instead of draining into a cancelled turn
+                        job = self.loop_job
+                        if job and self.loop_owner:
+                            if reason := job.limit(self.agent.meta):
+                                self.stop_loop(reason)
+                            elif job.next_at is None:
+                                job.finish()
                         leftovers = self.agent.take_inbox()   # sent after the model's last step: the next message
                         if not leftovers:
                             finished = True
@@ -2133,6 +2316,7 @@ class Interactive:
             finally:
                 if not finished:
                     with self.queue_lock:
+                        self.pause_loop("turn failed or interrupted")
                         finish()
                 self.refresh()
 
@@ -2170,7 +2354,7 @@ class Interactive:
             return
         rows = [(t.splitlines()[0][:200], f"+{len(t.splitlines()) - 1} lines" if "\n" in t else "") for t in sent]
         pick = self.select("Search what you sent", rows, subtitle="Type to filter · Enter puts it in the input")
-        if pick is not None and left.strip() and left != sent[pick]:
+        if pick is not None and left.strip() and left != sent[pick] and not recurring.is_command(left):
             self.prompt.buffer.history.append_string(left)        # replaced, not lost: ↑ brings it back
         self.prefill = sent[pick] if pick is not None else left
 
@@ -2205,7 +2389,9 @@ class Interactive:
 
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None) -> bool:
         """Run one turn (in the working thread). Returns False when the turn was interrupted or failed."""
-        self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
+        if self.agent.sync() and self.loop_turn:
+            self.pause_loop("session changed elsewhere")
+            return False
         asked, at, sent = text, len(self.agent.items), time.time()
 
         def record(commit: str | None) -> None:
@@ -2243,7 +2429,22 @@ class Interactive:
 
         status = ""
         try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+            scheduled = self.loop_turn
+            status, summary = self.agent.submit(
+                text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped,
+                expected_transcript_sha=self.agent.transcript_sha if scheduled else None)
+            with self.queue_lock:
+                # After the reply only the receipt and possibly a human follow-up remain. /loop stop must
+                # no longer cancel the worker, even if a checkpoint or notification is still pending.
+                owned = self.loop_turn is not None and self.loop_turn is self.loop_job
+                self.loop_turn = None
+                if owned and not self.stopping and status in ("replied", "done"):
+                    final = self.agent.final_message
+                    reply = summary
+                    if final and final.get("type") == "message":
+                        reply = "" if final.get("phase") == "commentary" else providers._text(final.get("content"))
+                    if recurring.requests_stop(reply):
+                        self.stop_loop("assistant")
         except (Cancelled, KeyboardInterrupt):
             self.agent.tools_gate = None
             self._said = ""
@@ -2289,7 +2490,7 @@ class Interactive:
             self.renderer.close_turn(Text(f"{status}: {summary}", style="err"))
         else:
             self.renderer.close_turn(Text.assemble(("✓ ", "ok"), (f"Worked for {tui.duration(worked)}", "dim")))
-            if not getattr(self, "titling", False) and session.auto_titles():
+            if not scheduled and not getattr(self, "titling", False) and session.auto_titles():
                 self.titling = True                       # one try per session opened: a failed one is not repeated
                 threading.Thread(target=session.auto_title, args=(self.dir,), name="freehand-title", daemon=True).start()
         self.notify(elapsed, status)
@@ -2341,11 +2542,11 @@ class Interactive:
         finally:
             self.asking = None
 
-    def ask(self, title: str, subtitle: str = "", default: str = "") -> str | None:
+    def ask(self, title: str, subtitle: str = "", default: str = "", *, hidden_prompt: bool = False) -> str | None:
         self.asking = title
         try:
             return tui.ask(title, style=self.style, subtitle=subtitle, default=default, input=self.pt_input,
-                           output=self.pt_output, log=self.log)
+                           output=self.pt_output, log=self.log, hidden=hidden_prompt, literal=hidden_prompt)
         finally:
             self.asking = None
 
@@ -3789,7 +3990,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
                 return startup_error(problem, "credentials")
             # a slash command that is a message is sent as the text it stands for, as the terminal sends it
             trusted = agent.cfg.get("project_instructions", True) is not False
-            message = usercommands.expand(workdir, message, project=trusted, taken=COMMANDS) or message
+            message = usercommands.expand(workdir, message, project=trusted, taken=HEADLESS_COMMANDS) or message
             # leaves the session idle, for the next message
             status, summary = agent.submit(message, on_cancel=stopped, interactive=False)
             rc = 1 if status in ("error", "stopped_usage_limit") else 0

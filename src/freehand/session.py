@@ -1042,8 +1042,8 @@ def _file_lock(d: Path, name: str, *, shared: bool = False) -> Iterator[None]:
     lock = safepath.check_within(sessions_dir(), d / ".state" / name)
     if osutil.WINDOWS:
         lock = session_lock_path(d)
-        if name == "checkpoint.lock":
-            lock = lock.with_suffix(".checkpoint.lock")
+        if name != "session.lock":
+            lock = lock.with_suffix("." + name)
         lock = safepath.check_within(auth.home(), lock)
         if osutil.is_link(lock):
             raise safepath.OutsideRoot(f"{lock} is a link")
@@ -1053,6 +1053,8 @@ def _file_lock(d: Path, name: str, *, shared: bool = False) -> Iterator[None]:
         try:
             osutil.lock(f, exclusive=not shared, blocking=False)
         except BlockingIOError:
+            if name == "loop.lock":
+                raise RuntimeError("Another terminal owns this session's loop. Stop it there first.") from None
             if name == "checkpoint.lock":
                 raise RuntimeError("A file checkpoint or deletion is in progress. Try again shortly.") from None
             raise RuntimeError("the model is working in that session in another Freehand; stop it there "
@@ -1065,10 +1067,17 @@ def checkpointing(d: Path) -> contextlib.AbstractContextManager[None]:
     return _file_lock(d, "checkpoint.lock", shared=True)
 
 
+def loop_lock(d: Path) -> contextlib.AbstractContextManager[None]:
+    """The turn lock alone would let two terminals take turns on the same saved schedule."""
+    if not osutil.can_lock():
+        raise RuntimeError("Loop lock unavailable")
+    return _file_lock(d, "loop.lock")
+
+
 @contextlib.contextmanager
 def locked(d: Path) -> Iterator[None]:
     """Keep the session idle, including checkpoint callbacks still writing after a text reply."""
-    with _file_lock(d, "session.lock"), _file_lock(d, "checkpoint.lock"):
+    with _file_lock(d, "session.lock"), _file_lock(d, "checkpoint.lock"), _file_lock(d, "loop.lock"):
         yield
 
 

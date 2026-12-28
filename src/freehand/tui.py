@@ -46,7 +46,7 @@ from prompt_toolkit.layout.utils import explode_text_fragments
 from prompt_toolkit.selection import PasteMode, SelectionState, SelectionType
 from prompt_toolkit.utils import get_cwidth
 
-from freehand import meter, usercommands
+from freehand import meter, recurring, usercommands
 from freehand.runtime import osutil
 
 Fragments = list[tuple[str, str]]
@@ -111,6 +111,8 @@ class Host(Protocol):
     def activity(self) -> Fragments: ...
     def footer_parts(self) -> tuple[str, float | None, str]: ...
     def interrupt(self) -> None: ...
+    def poll_loop(self) -> None: ...
+    def pause_loop(self, reason: str) -> None: ...
     def on_paste(self, data: str) -> str: ...
     def paste_image(self) -> str | None: ...
     def expand_last(self) -> None: ...
@@ -806,6 +808,20 @@ class InputBuffer(Buffer):
         return deleted
 
 
+class _WatchedInput:
+    """VT100 may hold a lone Esc or a partial paste before there is a key for before_key_press."""
+
+    def __init__(self, source: Any, area: InputArea) -> None:
+        self.source, self.area = source, area
+
+    def read_keys(self) -> Any:
+        self.area.last_input = time.monotonic()
+        return self.source.read_keys()
+
+    def __getattr__(self, key: str) -> Any:
+        return getattr(self.source, key)
+
+
 class InputArea:
     """One Application, run once per message: `read()` returns the text when Enter sends it."""
 
@@ -837,10 +853,13 @@ class InputArea:
         self.bar_origin = (0, 12)                          # where the footer's bar is: (column, cells)
         self.bar_kind = "wide"                             # meter.KINDS
         self.log = log
+        self.last_input = time.monotonic()
+        self.editing = False
+        self.wake = None
         self.app = Application(layout=Layout(self._layout() if log is None else HSplit([log.window(), self._layout()]),
                                              focused_element=self.input_window),
                                key_bindings=self._bindings(), style=style, erase_when_done=log is None,
-                               before_render=lambda _: self._sync_question(),
+                               before_render=self._before_render,
                                full_screen=log is not None, refresh_interval=0.12, input=input, output=output,
                                mouse_support=Condition(lambda: log is not None and mouse_capture[0]),
                                editing_mode=EditingMode.VI if vim else EditingMode.EMACS)
@@ -851,6 +870,7 @@ class InputArea:
                 copy_to_clipboard(text, self.app.output)
                 self.flash(f"Copied {len(text)} characters", 2.0)
             log.on_copy = copied
+        self.app.key_processor.before_key_press += self._key_pressed
         self.app.ttimeoutlen = 0.1            # a lone Esc acts at once; Esc then Enter still adds a line
         self.app.timeoutlen = 0.15            # (Esc is also the start of Esc-Enter: wait for that only briefly)
         threading.Thread(target=self._animate, daemon=True).start()
@@ -873,7 +893,41 @@ class InputArea:
             self.end_find()
         if self.log is not None:
             self.log.offset = 0                # back to the newest output
-        return self.app.run()
+        self.last_input = time.monotonic()
+        source = self.app.input
+        if getattr(self.host, "loop_job", None):
+            self.app.input = _WatchedInput(source, self)
+        try:
+            return self.app.run()
+        finally:
+            self.app.input = source
+            if self.wake is not None:
+                self.wake.cancel()
+                self.wake = None
+
+    def _key_pressed(self, processor: Any) -> None:
+        self.last_input = time.monotonic()
+
+    def _before_render(self, app: Application) -> None:
+        self._sync_question()
+        if self.host.busy:
+            self.last_input = time.monotonic()
+        elif (getattr(self.host, "loop_job", None) and self.wake is None and app.loop and not app.is_done):
+            # Refresh already runs while read() waits. Give ready keyboard events priority and never start a
+            # worker inside a render (or on the animation thread).
+            self.wake = app.loop.call_later(0, self._idle)
+
+    def _idle(self) -> None:
+        self.wake = None
+        app, keys = self.app, self.app.key_processor
+        parser = getattr(app.input, "vt100_parser", None)
+        if (not app.is_running or app.is_done or app.input.closed or self.editing or _questions
+                or time.monotonic() - self.last_input < 2 or not app.layout.has_focus(self.buffer)
+                or keys.input_queue or keys.key_buffer or getattr(parser, "_in_bracketed_paste", False)
+                or self.buffer.text or self.help or self.menu_visible() or self.finding or self.question
+                or self.slam or self._pending_questions()):
+            return
+        self.host.poll_loop()
 
     @property
     def vim(self) -> bool:
@@ -950,9 +1004,12 @@ class InputArea:
                     new = new[:-1] if new.endswith("\n") else new
                     self.buffer.restore_document(Document(new, len(new)))
             finally:
+                self.editing = False
+                self.last_input = time.monotonic()
                 os.unlink(path)
                 self.app.renderer.clear()
                 self.app.invalidate()
+        self.editing = True
         self.app.create_background_task(edit())
 
     def play_slam(self, before: float, after: float, note: str = "", by_model: bool = True,
@@ -976,11 +1033,13 @@ class InputArea:
 
     def clear_input(self) -> None:
         """Esc Esc or Ctrl-C on what is typed: cleared, not lost; ↑ brings it back, as it does a sent message."""
-        self.buffer.history.append_string(self.buffer.text)
+        private = recurring.is_command(self.buffer.text)
+        if not private:
+            self.buffer.history.append_string(self.buffer.text)
         self.buffer.reset()
         # reset() leaves the history to be read back at the next repaint; ↑ can arrive before that, on Windows often
         self.buffer.load_history_if_not_yet_loaded()
-        self.flash("Cleared · ↑ brings it back", 2.0)
+        self.flash("Cleared" if private else "Cleared · ↑ brings it back", 2.0)
 
     def give_back(self, text: str) -> None:
         """From the working thread: put *text* in the input, before whatever is being typed there."""
@@ -1003,6 +1062,7 @@ class InputArea:
         return self.buffer.text.startswith("!")
 
     def _text_changed(self) -> None:
+        self.last_input = time.monotonic()
         self.menu_closed = False
         self.help = False
         self.menu, self.menu_at = self._suggest(self.buffer.document.text_before_cursor), 0
@@ -1341,6 +1401,8 @@ class InputArea:
         def _(event: Any) -> None:
             # to the shell, as every terminal program goes (`fg` brings it back); it put a ^Z in the input
             if hasattr(__import__("signal"), "SIGTSTP"):
+                if getattr(self.host, "loop_job", None):
+                    self.host.pause_loop("suspended")
                 event.app.suspend_to_background()
 
         @kb.add("c-g", filter=~menu & typing)
@@ -1392,6 +1454,8 @@ class InputArea:
                 self.host.interrupt()
             elif self.buffer.text:
                 self.clear_input()
+            elif (job := getattr(self.host, "loop_job", None)) and not job.paused:
+                self.host.pause_loop("interrupted")
             elif time.time() - self.last_ctrl_c < 1.5:
                 self.app.exit(exception=EOFError())
             else:
@@ -1993,9 +2057,8 @@ def secret(title: str, *, style: Any, subtitle: str = "", input: Any = None, out
 
 
 def ask(title: str, *, style: Any, subtitle: str = "", default: str = "", input: Any = None, output: Any = None,
-        log: ScreenLog | None = None, hidden: bool = False) -> str | None:
-    """A line to type (*hidden*: shown as dots, its spaces dropped, as a key's are): Enter returns it, Esc gives it
-    up (None)."""
+        log: ScreenLog | None = None, hidden: bool = False, literal: bool = False) -> str | None:
+    """A line to type (*hidden*: shown as dots). Drop spaces in keys, not in a literal prompt."""
     buffer = Buffer(multiline=False, document=Document(default, len(default)))
 
     def head() -> Fragments:
@@ -2012,7 +2075,7 @@ def ask(title: str, *, style: Any, subtitle: str = "", default: str = "", input:
 
     @kb.add("enter")
     def _(event: Any) -> None:
-        text = "".join(buffer.text.split()) if hidden else buffer.text.strip()
+        text = buffer.text if literal else ("".join(buffer.text.split()) if hidden else buffer.text.strip())
         event.app.exit(result=text or None)
 
     # eager: the line editor's Alt bindings made a lone Esc wait a second for the key after it
@@ -2025,7 +2088,8 @@ def ask(title: str, *, style: Any, subtitle: str = "", default: str = "", input:
     @kb.add(Keys.BracketedPaste)
     def _(event: Any) -> None:
         # a copied key often brings a line break along
-        buffer.insert_text("".join(event.data.split()) if hidden else " ".join(event.data.split()))
+        separator = "" if hidden else " "
+        buffer.insert_text(event.data if literal else separator.join(event.data.split()))
 
     field = Window(BufferControl(buffer=buffer, input_processors=[PasswordProcessor(char="•")] if hidden else []),
                    height=1, get_line_prefix=lambda line, wrap_count: [("class:accent.bold", " › ")])

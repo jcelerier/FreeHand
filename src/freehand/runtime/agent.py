@@ -756,6 +756,7 @@ class Agent:
         self.prompt: str = ""
         self.items: list[dict[str, Any]] = []
         self.transcript_sha: str = ""
+        self.final_message: dict[str, Any] | None = None
         self.saved_len: int = 0             # number of items in the transcript.json we last wrote
         self.saved_bytes: int = 0           # its size
         self.edited_pending: bool = False   # an edited transcript has not yet been accepted by the API
@@ -1914,7 +1915,8 @@ class Agent:
         return bool(self.items) and self.meta.get("status") == "error" and self.meta["turn"] == turn
 
     def submit(self, text: str | Resume, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
-               on_cancel: Callable[[], None] | None = None, *, interactive: bool = True) -> tuple[str, str]:
+               on_cancel: Callable[[], None] | None = None, *, interactive: bool = True,
+               expected_transcript_sha: str | None = None) -> tuple[str, str]:
         """Submit a new message or resume a failed call. Returns (status, summary or reply text).
         A turn the person stops is tidied here (*on_cancel*, by default interrupted()) before Cancelled or
         KeyboardInterrupt goes on to the caller."""
@@ -1925,7 +1927,17 @@ class Agent:
                 if clear_cancel:
                     self.reset_cancel()
                 self._check_cancel()
-                self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
+                if expected_transcript_sha is None:
+                    self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
+                else:
+                    # A scheduled message must not send another terminal's pending ! output. sync() alone
+                    # cannot detect this: add_user_context can update the transcript without writing meta.
+                    try:
+                        current = sha(_osutil.read_bytes(self.h / "transcript.json"))
+                    except FileNotFoundError:
+                        current = ""
+                    if current != expected_transcript_sha or current != self.transcript_sha:
+                        raise ValueError("The conversation changed before the scheduled turn.")
                 # Another process may have advanced the session since the button was clicked.
                 if isinstance(text, Resume) and not self.can_resume(text.turn):
                     raise ValueError("This failed request is no longer current.")
@@ -2223,6 +2235,9 @@ class Agent:
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
             # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
             if not calls and resp.get("status") != "incomplete":
+                # The combined reply may also include commentary preceding the final answer.
+                self.final_message = next((item for item in reversed(new_items)
+                                           if item.get("role") == "assistant"), None)
                 return ("replied" if interactive else "done"), reply
 
 
